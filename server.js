@@ -429,6 +429,39 @@ app.get('/v1/models', async (req, res) => {
   }
 });
 
+// ---- Lembrete de formato (post-history) -------------------------------
+// Acrescenta um lembrete curto ao FINAL da última mensagem do usuário, que é
+// onde o modelo presta mais atenção. Não aparece no chat nem no histórico do
+// Janitor. Para trocar o texto, defina FORMAT_REMINDER no ambiente; para
+// desligar, FORMAT_REMINDER=off.
+const DEFAULT_FORMAT_REMINDER = [
+    '[Format reminder. Apply it silently and never mention it.]',
+    'Narration, actions and object sounds go inside *asterisks*. Speech goes inside "quotes", outside asterisks, never like *"this"*.',
+    'Thoughts go inside `backticks`. Voice sounds and symbols go inside the quotes (or the narration asterisks) and are never alone between blocks.',
+    'Two narration blocks never touch: if no speech or thought is between them, write them as one block.',
+    'Use correct Brazilian Portuguese punctuation (commas and full stops) in every paragraph, including the last ones.',
+    'Reply with the roleplay text only.'
+].join(' ');
+
+const FORMAT_REMINDER = process.env.FORMAT_REMINDER ?? DEFAULT_FORMAT_REMINDER;
+
+function withFormatReminder(messages) {
+    if (!FORMAT_REMINDER || FORMAT_REMINDER.trim().toLowerCase() === 'off') return messages;
+    if (!Array.isArray(messages) || messages.length === 0) return messages;
+    const last = messages[messages.length - 1];
+    if (!last || last.role !== 'user') return messages;
+
+    let newLast;
+    if (typeof last.content === 'string') {
+        newLast = { ...last, content: `${last.content}\n\n${FORMAT_REMINDER}` };
+    } else if (Array.isArray(last.content)) {
+        newLast = { ...last, content: [...last.content, { type: 'text', text: FORMAT_REMINDER }] };
+    } else {
+        return messages;
+    }
+    return [...messages.slice(0, -1), newLast];
+}
+
 app.post('/v1/chat/completions', async (req, res) => {
     let streamEndedCleanly = false;
     let upstreamStream = null;
@@ -464,6 +497,7 @@ app.post('/v1/chat/completions', async (req, res) => {
 
 const baseRequest = {
     ...forwardedFields,
+    messages: withFormatReminder(forwardedFields.messages),
     temperature: temperature ?? 0.7,
     max_tokens: Math.min(max_tokens ?? 8192, MAX_TOKENS_LIMIT),
     stream: stream || false
