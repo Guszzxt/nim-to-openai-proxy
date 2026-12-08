@@ -436,9 +436,8 @@ app.get('/v1/models', async (req, res) => {
 // desligar, FORMAT_REMINDER=off.
 const DEFAULT_FORMAT_REMINDER = [
     '[Format reminder. Apply it silently and never mention it.]',
-    'Narration, actions and object sounds go inside *asterisks*. Speech goes inside "quotes", outside asterisks, never like *"this"*.',
-    'Thoughts go inside `backticks`. Voice sounds and symbols go inside the quotes (or the narration asterisks) and are never alone between blocks.',
-    'Two narration blocks never touch: if no speech or thought is between them, write them as one block.',
+    'Narration, actions and object sounds go inside one *asterisk block* per stretch of narration, with each sound effect written as its own short sentence inside it: *Ela agarrou o pacote. Poc-poc! Depois, riu baixinho.*',
+    'Speech goes inside "quotes", outside the asterisks. Thoughts go inside `backticks`. Voice sounds and symbols stay inside the quotes.',
     'Use correct Brazilian Portuguese punctuation (commas and full stops) in every paragraph, including the last ones.',
     'Reply with the roleplay text only.'
 ].join(' ');
@@ -460,6 +459,103 @@ function withFormatReminder(messages) {
         return messages;
     }
     return [...messages.slice(0, -1), newLast];
+}
+
+
+// ---- Filtro de formatação (FORMAT_FIX) ---------------------------------
+// Refaz os asteriscos da narração a partir das aspas ("fala") e das crases
+// (`pensamento`), que os modelos costumam acertar. Resolve de forma
+// determinística: blocos de narração colados, som fora dos asteriscos, fala
+// dentro de asteriscos e símbolo solto fora das aspas/crases.
+// Se algo estiver estranho (aspas ou crases desbalanceadas, negrito etc.),
+// o texto original é devolvido sem nenhuma alteração.
+// Para desligar: FORMAT_FIX=off no ambiente.
+const FORMAT_FIX = (process.env.FORMAT_FIX ?? 'on').trim().toLowerCase() !== 'off';
+
+function attachSymbols(token, symbols) {
+    const syms = symbols.trim().replace(/\s+/g, ' ');
+    token.s = token.s.replace(/\s+$/, '') + ' ' + syms;
+}
+
+function fixLine(p) {
+    try {
+        if (!p || !p.trim()) return p;
+        if (p.includes('**') || /[“”«»]/.test(p)) return p;
+        const quotes = (p.match(/"/g) || []).length;
+        const ticks = (p.match(/`/g) || []).length;
+        if (quotes % 2 !== 0 || ticks % 2 !== 0) return p;
+        if (!p.includes('*') && quotes === 0 && ticks === 0) return p;
+
+        const tokens = [];
+        let cur = '';
+        let i = 0;
+        while (i < p.length) {
+            const c = p[i];
+            if (c === '"' || c === '`') {
+                const end = p.indexOf(c, i + 1);
+                if (end === -1) return p;
+                if (cur) { tokens.push({ t: 'N', s: cur }); cur = ''; }
+                tokens.push({ t: c === '"' ? 'Q' : 'T', s: p.slice(i + 1, end) });
+                i = end + 1;
+            } else {
+                cur += c;
+                i++;
+            }
+        }
+        if (cur) tokens.push({ t: 'N', s: cur });
+
+        const out = [];
+        for (const tk of tokens) {
+            if (tk.t === 'N') {
+                let txt = tk.s.replace(/\*/g, '').replace(/\s+/g, ' ').trim();
+                const m = txt.match(/^((?:[♡✧♪♫☆❀♥]\s*)+)/);
+                if (m && out.length > 0) {
+                    attachSymbols(out[out.length - 1], m[1]);
+                    txt = txt.slice(m[0].length).trim();
+                }
+                if (txt) out.push({ t: 'N', s: txt });
+            } else {
+                const inner = tk.s.replace(/\*/g, '').replace(/\s+/g, ' ').trim();
+                out.push({ t: tk.t, s: inner });
+            }
+        }
+        if (out.length === 0) return p;
+
+        const lead = p.match(/^\s*/)[0];
+        const trail = p.match(/\s*$/)[0];
+        return lead + out.map(tk =>
+            tk.t === 'N' ? `*${tk.s}*` : tk.t === 'Q' ? `"${tk.s}"` : `\`${tk.s}\``
+        ).join(' ') + trail;
+    } catch (e) {
+        return p;
+    }
+}
+
+function fixText(text) {
+    if (!FORMAT_FIX || !text) return text;
+    try {
+        return text.split(/(\n+)/).map((seg, i) => (i % 2 === 1 ? seg : fixLine(seg))).join('');
+    } catch (e) {
+        return text;
+    }
+}
+
+// Acumula o texto do stream e libera linha por linha já corrigida.
+class FormatFixer {
+    constructor() { this.buf = ''; }
+    push(text) {
+        this.buf += text || '';
+        const idx = this.buf.lastIndexOf('\n');
+        if (idx < 0) return '';
+        const ready = this.buf.slice(0, idx + 1);
+        this.buf = this.buf.slice(idx + 1);
+        return fixText(ready);
+    }
+    flush() {
+        const rest = this.buf;
+        this.buf = '';
+        return rest ? fixText(rest) : '';
+    }
 }
 
 app.post('/v1/chat/completions', async (req, res) => {
@@ -528,6 +624,7 @@ const baseRequest = {
       let cleanedUp = false;
       const normalizer = new StreamNormalizer(usedModel);
       const toolRecovery = new ToolCallStreamRecovery();
+      const formatFixer = (FORMAT_FIX && !req.body.tools && !(SHOW_REASONING && inlineReasoning)) ? new FormatFixer() : null;
 
       const cleanup = () => {
         if (cleanedUp) return;
@@ -586,6 +683,12 @@ const baseRequest = {
             }
 
             delta.content = clientContent;
+
+            if (formatFixer) {
+              let fixedContent = formatFixer.push(delta.content || '');
+              if (data.choices?.[0]?.finish_reason) fixedContent += formatFixer.flush();
+              delta.content = fixedContent;
+            }
 
             if (SHOW_REASONING && normalizedDelta.reasoning) {
               delta.reasoning = normalizedDelta.reasoning;
@@ -648,6 +751,10 @@ const baseRequest = {
         if (toolRecoveryLeftover) {
           console.warn('[TOOL_CALL_RECOVERY] Stream ended mid <tool_call> tag; flushing raw text instead of dropping it.');
           flushedDelta.content = (flushedDelta.content || '') + toolRecoveryLeftover;
+        }
+
+        if (formatFixer) {
+          flushedDelta.content = formatFixer.push(flushedDelta.content || '') + formatFixer.flush();
         }
 
         if (flushedDelta.content || flushedDelta.reasoning) {
@@ -738,6 +845,7 @@ const baseRequest = {
 
           const { content: cleanedContent, toolCalls: recoveredToolCalls } = extractLeakedToolCalls(content);
           content = cleanedContent;
+          if (FORMAT_FIX && !req.body.tools && !(SHOW_REASONING && inlineReasoning)) content = fixText(content);
 
           if (SHOW_REASONING && inlineReasoning && reasoning) {
             content = `<thinking>\n${reasoning}\n</thinking>\n\n${content}`;
