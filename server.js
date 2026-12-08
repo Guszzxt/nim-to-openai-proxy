@@ -437,7 +437,7 @@ app.get('/v1/models', async (req, res) => {
 const DEFAULT_FORMAT_REMINDER = [
     '[Format reminder. Apply it silently and never mention it.]',
     'Narration, actions and object sounds go inside one *asterisk block* per stretch of narration, with each sound effect written as its own short sentence inside it: *Ela agarrou o pacote. Poc-poc! Depois, riu baixinho.*',
-    'Speech goes inside "quotes", outside the asterisks. Thoughts go inside `backticks`. Voice sounds and symbols stay inside the quotes.',
+    'Speech goes inside "quotes", outside the asterisks. Thoughts go inside `backticks`. Voice sounds (like "Mmph!" or "Haa...") and expressive symbols (♡ ✧ ♪ ☆ ❀) stay inside the quotes or backticks, at the end of the line: include several symbols in every response.',
     'Use correct Brazilian Portuguese punctuation (commas and full stops) in every paragraph, including the last ones.',
     'Reply with the roleplay text only.'
 ].join(' ');
@@ -480,7 +480,9 @@ function attachSymbols(token, symbols) {
 function fixLine(p) {
     try {
         if (!p || !p.trim()) return p;
-        if (p.includes('**') || /[“”«»]/.test(p)) return p;
+        if (/[“”«»]/.test(p)) return p;
+        // negrito de verdade (**palavra**) não é mexido; ** soltos são tratados como erro
+        if (/\*\*[^\s*](?:[^*]*[^\s*])?\*\*/.test(p)) return p;
         const quotes = (p.match(/"/g) || []).length;
         const ticks = (p.match(/`/g) || []).length;
         if (quotes % 2 !== 0 || ticks % 2 !== 0) return p;
