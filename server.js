@@ -26,6 +26,11 @@ const DISCORD_WEBHOOK_URL = process.env.DISCORD_WEBHOOK_URL;
 const DEBUG_MODE = process.env.DEBUG_MODE === 'true';
 
 const MAX_TOKENS_LIMIT = 65536;
+// Piso de tokens de saída: o Janitor limita a 5000 (e 0 = "sem limite" pode virar 0 ou um
+// valor pequeno no provedor). O raciocínio do modelo também consome esses tokens, então a
+// resposta era cortada ("você usou todos os tokens de saída"). O proxy usa o MAIOR entre o
+// valor do Janitor e este piso. Para respeitar sempre o valor do Janitor: MIN_OUTPUT_TOKENS=1
+const MIN_OUTPUT_TOKENS = Number(process.env.MIN_OUTPUT_TOKENS) || 16384;
 
 // Shared keep-alive agent for connection reuse on long-lived deployments.
 const keepAliveAgent = new https.Agent({
@@ -597,7 +602,7 @@ const baseRequest = {
     ...forwardedFields,
     messages: withFormatReminder(forwardedFields.messages),
     temperature: temperature ?? 0.7,
-    max_tokens: Math.min(max_tokens ?? 8192, MAX_TOKENS_LIMIT),
+    max_tokens: Math.min(Math.max(Number(max_tokens) || 0, MIN_OUTPUT_TOKENS), MAX_TOKENS_LIMIT),
     stream: stream || false
 };
         const { response, model: usedModel } = await callWithFallback(
@@ -941,6 +946,7 @@ app.use((req, res) => {
 const server = app.listen(PORT, () => {
   console.log(`[PROXY] Hybrid proxy running on port ${PORT}`);
   console.log(`[PROXY] Max tokens limit: ${MAX_TOKENS_LIMIT}`);
+  console.log(`[PROXY] Min output tokens: ${MIN_OUTPUT_TOKENS}`);
   validateModels().catch(err => {
     console.error('[VALIDATION] Startup check failed:', err.message);
   });
