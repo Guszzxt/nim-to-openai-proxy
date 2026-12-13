@@ -547,11 +547,103 @@ function fixText(text) {
     }
 }
 
+// ---- Guarda contra vazamento de rascunho (LEAK_GUARD) -----------------
+// Alguns modelos escrevem o raciocínio/rascunho dentro da resposta ("wait", "FINAL OUTPUT",
+// "(reescrevo sem repetir:)", parágrafos repetidos, tags </think>). Com o guarda ligado,
+// o proxy segura a resposta inteira, remove esses trechos e entrega só o roleplay.
+// Consequência: o texto aparece de uma vez ao final (sem streaming). Desligar: LEAK_GUARD=off
+const LEAK_GUARD = (process.env.LEAK_GUARD ?? 'on').trim().toLowerCase() !== 'off';
+
+const LEAK_MARKER = /(FINAL OUTPUT|FINAL VERSION|FINAL ANSWER|VERS[ÃA]O FINAL|OUTPUT BEGINS)(?:[^\n)\]:]{0,80}[)\]:]|[^\n]*)/gi;
+// Palavras que não aparecem em roleplay: uma ocorrência já indica comentário do modelo.
+const META_STRONG = /(final output|final version|final answer|vers[ãa]o final|assembling|\boops\b|compliance|standalone|\bmerged?\b)/i;
+// Palavras que podem aparecer numa narração legítima: só contam em combinação.
+const META_EN = /(paragraph|asterisk\w*|\bwait\b|\bhmm\b|\bdraft\b|rewrit\w*|composing|corrected|cleaned|verified|formatting|formatted)/gi;
+const META_PT = /(par[aá]grafo|rascunho|reescrev\w*|reformul\w*|corrig\w*|duplica\w*|formata\w*)/gi;
+
+function isMeta(str) {
+    if (META_STRONG.test(str)) return true;
+    const en = new Set((str.match(META_EN) || []).map(w => w.toLowerCase().slice(0, 5))).size;
+    const pt = new Set((str.match(META_PT) || []).map(w => w.toLowerCase().slice(0, 5))).size;
+    return en >= 2 || (en >= 1 && pt >= 1) || pt >= 3;
+}
+
+// Remove comentários entre parênteses, linhas/blocos de comentário e parágrafos repetidos.
+function cleanBody(t) {
+    const seen = new Set();
+    const out = [];
+    for (let line of t.split('\n')) {
+        if (!line.trim()) { out.push(line); continue; }
+        line = line.replace(/^(\s*\*?\s*)\([^)\n]{2,200}\)\s*/, '$1');
+        line = line.replace(/\*[^*\n]{3,}\*/g, blk => (isMeta(blk) ? '' : blk));
+        const bare = line.replace(/[*\s]/g, '');
+        if (!bare || /^\(.*\)$/.test(bare)) continue;
+        if (!/["`*]/.test(line) && isMeta(line)) continue;
+        const key = bare.toLowerCase();
+        if (key.length >= 60) {
+            if (seen.has(key)) continue;
+            seen.add(key);
+        }
+        out.push(line);
+    }
+    return out.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+// Posição do primeiro trecho que é claramente comentário do modelo (ou -1).
+function findLeakStart(t) {
+    let pos = 0;
+    for (const line of t.split('\n')) {
+        const bare = line.replace(/[*\s]/g, '');
+        if (bare) {
+            if (/^\(.*\)$/.test(bare)) return pos;
+            if (!/["`*]/.test(line) && isMeta(line)) return pos;
+            const re = /\*[^*\n]{3,}\*/g;
+            let m;
+            while ((m = re.exec(line))) {
+                if (isMeta(m[0])) return pos + m.index;
+            }
+        }
+        pos += line.length + 1;
+    }
+    return -1;
+}
+
+function cleanLeaks(text) {
+    try {
+        let t = String(text);
+        if (t.includes('</think>')) t = t.slice(t.lastIndexOf('</think>') + 8);
+        t = t.replace(/<\/?think>/gi, '');
+
+        // "versão final" declarada pelo modelo: fica o que vem depois, se for aproveitável
+        let last = null, m;
+        LEAK_MARKER.lastIndex = 0;
+        while ((m = LEAK_MARKER.exec(t))) last = m;
+        let usedAfter = false;
+        if (last) {
+            const after = t.slice(last.index + last[0].length);
+            if (cleanBody(after).length > 80) { t = after; usedAfter = true; }
+            else t = t.slice(0, last.index);
+        }
+
+        // sem versão final aproveitável: corta no primeiro comentário, se já havia texto bom antes
+        if (!usedAfter) {
+            const idx = findLeakStart(t);
+            if (idx >= 0 && t.slice(0, idx).trim().length >= 80) t = t.slice(0, idx);
+        }
+
+        const result = cleanBody(t);
+        return result.length > 0 ? result : String(text);
+    } catch (e) {
+        return text;
+    }
+}
+
 // Acumula o texto do stream e libera linha por linha já corrigida.
 class FormatFixer {
-    constructor() { this.buf = ''; }
+    constructor(holdAll = false) { this.buf = ''; this.holdAll = holdAll; }
     push(text) {
         this.buf += text || '';
+        if (this.holdAll) return '';
         const idx = this.buf.lastIndexOf('\n');
         if (idx < 0) return '';
         const ready = this.buf.slice(0, idx + 1);
@@ -559,9 +651,11 @@ class FormatFixer {
         return fixText(ready);
     }
     flush() {
-        const rest = this.buf;
+        let rest = this.buf;
         this.buf = '';
-        return rest ? fixText(rest) : '';
+        if (!rest) return '';
+        if (this.holdAll) rest = cleanLeaks(rest);
+        return fixText(rest);
     }
 }
 
@@ -631,7 +725,7 @@ const baseRequest = {
       let cleanedUp = false;
       const normalizer = new StreamNormalizer(usedModel);
       const toolRecovery = new ToolCallStreamRecovery();
-      const formatFixer = (FORMAT_FIX && !req.body.tools && !(SHOW_REASONING && inlineReasoning)) ? new FormatFixer() : null;
+      const formatFixer = ((FORMAT_FIX || LEAK_GUARD) && !req.body.tools && !(SHOW_REASONING && inlineReasoning)) ? new FormatFixer(LEAK_GUARD) : null;
 
       const cleanup = () => {
         if (cleanedUp) return;
@@ -852,7 +946,7 @@ const baseRequest = {
 
           const { content: cleanedContent, toolCalls: recoveredToolCalls } = extractLeakedToolCalls(content);
           content = cleanedContent;
-          if (FORMAT_FIX && !req.body.tools && !(SHOW_REASONING && inlineReasoning)) content = fixText(content);
+          if ((FORMAT_FIX || LEAK_GUARD) && !req.body.tools && !(SHOW_REASONING && inlineReasoning)) content = fixText(LEAK_GUARD ? cleanLeaks(content) : content);
 
           if (SHOW_REASONING && inlineReasoning && reasoning) {
             content = `<thinking>\n${reasoning}\n</thinking>\n\n${content}`;
