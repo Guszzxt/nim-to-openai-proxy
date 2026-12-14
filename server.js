@@ -94,8 +94,8 @@ const MODEL_MAPPING = {
   'deepseek': 'deepseek-ai/deepseek-v4.1-flash',
   'mistralai': 'mistralai/mistral-large-4-1t-a52b',
   'trauma': 'nvidia/nemotron-3-ultra-550b-a55b',
-  'mistral': 'mistralai/mistral-large-4-1t-a52b'
-  'thinkingmach': 'thinkingmachines/inkling-2-small'
+  'mistral': 'mistralai/mistral-large-4-1t-a52b',
+  'thinkingmach': 'thinkingmachines/inkling-2-small',
 };
 
 // Used when an unrecognized alias is requested. Must point at a live model.
