@@ -110,6 +110,13 @@ const FALLBACK_MODELS = [
 
 app.use(cors());
 app.use(express.json({ limit: '50mb' }));
+// Aceita POST na raiz e em /chat/completions (alguns clientes não completam o caminho)
+app.use((req, res, next) => {
+  if (req.method === 'POST' && (req.path === '/' || req.path === '/chat/completions' || req.path === '/v1')) {
+    req.url = '/v1/chat/completions';
+  }
+  next();
+});
 
 // Malformed JSON body -> clean OpenAI-style error instead of Express's default HTML error page.
 app.use((err, req, res, next) => {
