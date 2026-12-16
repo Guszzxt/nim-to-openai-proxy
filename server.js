@@ -96,6 +96,7 @@ const MODEL_MAPPING = {
   'trauma': 'nvidia/nemotron-3-ultra-550b-a55b',
   'mistral': 'mistralai/mistral-large-4-1t-a52b',
   'thinkingmach': 'thinkingmachines/inkling-2-small',
+  'kimi': 'moonshotai/kimi-k3.1-pro',
 };
 
 // Used when an unrecognized alias is requested. Must point at a live model.
