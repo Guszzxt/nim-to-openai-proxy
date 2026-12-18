@@ -667,6 +667,101 @@ class FormatFixer {
         return fixText(rest);
     }
 }
+// ---- Retry automático quando a resposta vem em espiral/lixo (LEAK_RETRIES) ----
+// Com LEAK_GUARD ligado, pedidos com stream passam por aqui: o proxy faz o pedido sem stream
+// (por dentro, para si mesmo), confere se a resposta presta e, se não, tenta de novo com
+// temperatura um pouco menor. Só então envia o texto ao Janitor. LEAK_RETRIES=0 desliga o retry.
+const LEAK_RETRIES = Number.isFinite(Number(process.env.LEAK_RETRIES)) && process.env.LEAK_RETRIES !== undefined
+    ? Math.max(0, Number(process.env.LEAK_RETRIES)) : 2;
+
+function judgeResponse(text) {
+    const t = String(text || '').trim();
+    if (t.length < 150) return { ok: false, score: 0, reason: 'curta demais' };
+    const letters = t.replace(/[^A-Za-zÀ-ÿ]/g, '').length;
+    const upper = t.replace(/[^A-ZÀ-Ý]/g, '').length;
+    const upperRatio = letters ? upper / letters : 0;
+    const score = 1 - Math.min(1, upperRatio * 3);
+    if (upperRatio > 0.25) return { ok: false, score, reason: 'maiúsculas demais' };
+    if (/(INTERCEPT|PURGED|PURGADO|RELAPSE|TRANSMISSION|FINAL (REAL|MASTERPIECE|OUTPUT|VERSION)|RESPOSTA FINAL)/.test(t)) {
+        return { ok: false, score: score * 0.3, reason: 'marcadores de rascunho' };
+    }
+    if (/\b([\wÀ-ÿ]{2,12})(?:[\s\-]+\1\b){10,}/i.test(t)) return { ok: false, score: score * 0.3, reason: 'repetição' };
+    if (t.length > 14000) return { ok: false, score: score * 0.2, reason: 'longa demais' };
+    const words = t.toLowerCase().match(/[a-zà-ÿ]{2,}/g) || [];
+    if (words.length > 150 && new Set(words).size / words.length < 0.3) {
+        return { ok: false, score: score * 0.2, reason: 'vocabulário repetitivo' };
+    }
+    const roleplayLines = t.split('\n').filter(l => /^\s*[*"`]/.test(l)).length;
+    if (roleplayLines < 2) return { ok: false, score: score * 0.5, reason: 'poucos parágrafos de roleplay' };
+    return { ok: true, score };
+}
+
+async function guardedStream(req, res) {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    let aborted = false;
+    const keepAlive = setInterval(() => {
+        if (!res.writableEnded && !res.destroyed) res.write(':\n\n');
+    }, 5000);
+    res.on('close', () => { aborted = true; clearInterval(keepAlive); });
+
+    try {
+        let best = null;
+        for (let attempt = 0; attempt <= LEAK_RETRIES; attempt++) {
+            if (aborted) return;
+            const body = { ...req.body, stream: false };
+            if (attempt > 0) {
+                const base = typeof body.temperature === 'number' ? body.temperature : 0.7;
+                body.temperature = Math.max(0.3, base - 0.15 * attempt);
+            }
+            const headers = {
+                Authorization: req.headers.authorization || '',
+                'Content-Type': 'application/json',
+                'x-guard-internal': '1'
+            };
+            if (req.headers['x-reasoning-format']) headers['x-reasoning-format'] = req.headers['x-reasoning-format'];
+            const r = await axios.post(`http://127.0.0.1:${PORT}/v1/chat/completions`, body, {
+                headers, timeout: 900000, validateStatus: () => true
+            });
+            if (r.status >= 400) {
+                const e = new Error(r.data?.error?.message || `HTTP ${r.status}`);
+                e.status = r.status;
+                throw e;
+            }
+            const content = r.data?.choices?.[0]?.message?.content || '';
+            const verdict = judgeResponse(content);
+            if (!best || verdict.score >= best.score) best = { data: r.data, content, score: verdict.score };
+            if (verdict.ok) { best = { data: r.data, content, score: verdict.score }; break; }
+            console.warn(`[GUARD] resposta rejeitada (${verdict.reason}); tentativa ${attempt + 1}/${LEAK_RETRIES + 1}`);
+        }
+        clearInterval(keepAlive);
+        if (aborted) return;
+        const d = best.data;
+        const base = {
+            id: d.id || `chatcmpl-${Date.now()}`,
+            object: 'chat.completion.chunk',
+            created: d.created || Math.floor(Date.now() / 1000),
+            model: d.model || req.body.model
+        };
+        res.write(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: 'assistant', content: best.content }, finish_reason: null }] })}\n\n`);
+        res.write(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: {}, finish_reason: d.choices?.[0]?.finish_reason || 'stop' }] })}\n\n`);
+        res.write('data: [DONE]\n\n');
+        res.end();
+    } catch (err) {
+        clearInterval(keepAlive);
+        console.error('[GUARD] erro:', err.message);
+        const status = err.status || err.response?.status || 500;
+        if (!res.headersSent) {
+            res.set('Content-Type', 'application/json');
+            res.status(status).json({ error: { message: err.message, type: 'invalid_request_error', code: status } });
+        } else if (!res.writableEnded) {
+            res.write(`data: ${JSON.stringify({ error: { message: err.message, type: 'proxy_error' } })}\n\n`);
+            res.write('data: [DONE]\n\n');
+            res.end();
+        }
+    }
+}
 
 app.post('/v1/chat/completions', async (req, res) => {
     let streamEndedCleanly = false;
@@ -675,7 +770,13 @@ app.post('/v1/chat/completions', async (req, res) => {
 
     try {
         const { model, max_tokens, temperature, stream, reasoning_effort } = req.body;
-
+if (stream && LEAK_GUARD && LEAK_RETRIES > 0 && !req.body.tools
+            && !req.headers['x-guard-internal']
+            && !(SHOW_REASONING && req.headers['x-reasoning-format'] === 'inline')) {
+            await guardedStream(req, res);
+            return;
+}
+      
         if (stream) {
             res.setHeader('Content-Type', 'text/event-stream');
             res.setHeader('Cache-Control', 'no-cache');
