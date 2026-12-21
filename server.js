@@ -667,6 +667,69 @@ class FormatFixer {
         return fixText(rest);
     }
 }
+
+// Filtra vazamentos em streaming sem acumular a resposta inteira.
+// Linhas completas são avaliadas antes de serem encaminhadas ao cliente.
+class StreamLeakGuard {
+    constructor() {
+        this.buf = '';
+        this.inThink = false;
+        this.blocked = false;
+        this.seen = new Set();
+    }
+    processLine(rawLine) {
+        let line = rawLine;
+        let out = '';
+        while (line) {
+            if (this.inThink) {
+                const end = line.toLowerCase().indexOf('</think>');
+                if (end < 0) return '';
+                line = line.slice(end + 8);
+                this.inThink = false;
+                continue;
+            }
+            const start = line.toLowerCase().indexOf('<think>');
+            if (start >= 0) {
+                out += line.slice(0, start);
+                line = line.slice(start + 7);
+                this.inThink = true;
+                continue;
+            }
+            out += line;
+            break;
+        }
+        if (this.blocked || !out) return '';
+        out = out.replace(/^(\s*\*?\s*)\([^\)\n]{2,200}\)\s*/, '$1');
+        const trimmed = out.trim();
+        if (!trimmed) return out;
+        if (isMeta(trimmed) || LEAK_MARKER.test(trimmed)) {
+            this.blocked = true;
+            console.warn('[LEAK_GUARD] comentário/ marcador suspeito bloqueado durante streaming');
+            LEAK_MARKER.lastIndex = 0;
+            return '';
+        }
+        LEAK_MARKER.lastIndex = 0;
+        const key = trimmed.replace(/[*\s]/g, '').toLowerCase();
+        if (key.length >= 60) {
+            if (this.seen.has(key)) return '';
+            this.seen.add(key);
+        }
+        return out;
+    }
+    push(text) {
+        if (this.blocked) return '';
+        this.buf += text || '';
+        const lines = this.buf.split('\n');
+        this.buf = lines.pop() || '';
+        return lines.map(line => this.processLine(line) + '\n').join('');
+    }
+    flush() {
+        if (this.blocked) { this.buf = ''; return ''; }
+        const rest = this.buf;
+        this.buf = '';
+        return rest ? this.processLine(rest) : '';
+    }
+}
 // ---- Retry automático quando a resposta vem em espiral/lixo (LEAK_RETRIES) ----
 // Com LEAK_GUARD ligado, pedidos com stream passam por aqui: o proxy faz o pedido sem stream
 // (por dentro, para si mesmo), confere se a resposta presta e, se não, tenta de novo com
@@ -729,12 +792,10 @@ async function guardedStream(req, res) {
                 e.status = r.status;
                 throw e;
             }
-            const msg = r.data?.choices?.[0]?.message || {};
-            const content = msg.content || '';
-            const reasoning = msg.reasoning_content || '';
+            const content = r.data?.choices?.[0]?.message?.content || '';
             const verdict = judgeResponse(content);
-            if (!best || verdict.score >= best.score) best = { data: r.data, content, reasoning, score: verdict.score };
-            if (verdict.ok) { best = { data: r.data, content, reasoning, score: verdict.score }; break; }
+            if (!best || verdict.score >= best.score) best = { data: r.data, content, score: verdict.score };
+            if (verdict.ok) { best = { data: r.data, content, score: verdict.score }; break; }
             console.warn(`[GUARD] resposta rejeitada (${verdict.reason}); tentativa ${attempt + 1}/${LEAK_RETRIES + 1}`);
         }
         clearInterval(keepAlive);
@@ -746,12 +807,7 @@ async function guardedStream(req, res) {
             created: d.created || Math.floor(Date.now() / 1000),
             model: d.model || req.body.model
         };
-        if (best.reasoning) {
-            res.write(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: 'assistant', reasoning_content: best.reasoning }, finish_reason: null }] })}\n\n`);
-            res.write(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { content: best.content }, finish_reason: null }] })}\n\n`);
-        } else {
-            res.write(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: 'assistant', content: best.content }, finish_reason: null }] })}\n\n`);
-        }
+        res.write(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: 'assistant', content: best.content }, finish_reason: null }] })}\n\n`);
         res.write(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: {}, finish_reason: d.choices?.[0]?.finish_reason || 'stop' }] })}\n\n`);
         res.write('data: [DONE]\n\n');
         res.end();
@@ -777,13 +833,7 @@ app.post('/v1/chat/completions', async (req, res) => {
 
     try {
         const { model, max_tokens, temperature, stream, reasoning_effort } = req.body;
-if (stream && LEAK_GUARD && LEAK_RETRIES > 0 && !req.body.tools
-            && !req.headers['x-guard-internal']
-            && !(SHOW_REASONING && req.headers['x-reasoning-format'] === 'inline')) {
-            await guardedStream(req, res);
-            return;
-}
-      
+
         if (stream) {
             res.setHeader('Content-Type', 'text/event-stream');
             res.setHeader('Cache-Control', 'no-cache');
@@ -842,7 +892,8 @@ const baseRequest = {
       let cleanedUp = false;
       const normalizer = new StreamNormalizer(usedModel);
       const toolRecovery = new ToolCallStreamRecovery();
-      const formatFixer = ((FORMAT_FIX || LEAK_GUARD) && !req.body.tools && !(SHOW_REASONING && inlineReasoning)) ? new FormatFixer(LEAK_GUARD) : null;
+      const streamLeakGuard = (LEAK_GUARD && !req.body.tools && !(SHOW_REASONING && inlineReasoning)) ? new StreamLeakGuard() : null;
+      const formatFixer = (FORMAT_FIX && !LEAK_GUARD && !req.body.tools && !(SHOW_REASONING && inlineReasoning)) ? new FormatFixer(false) : null;
 
       const cleanup = () => {
         if (cleanedUp) return;
@@ -901,6 +952,11 @@ const baseRequest = {
             }
 
             delta.content = clientContent;
+
+            if (streamLeakGuard) {
+              delta.content = streamLeakGuard.push(delta.content || '');
+              if (data.choices?.[0]?.finish_reason) delta.content += streamLeakGuard.flush();
+            }
 
             if (formatFixer) {
               let fixedContent = formatFixer.push(delta.content || '');
@@ -969,6 +1025,10 @@ const baseRequest = {
         if (toolRecoveryLeftover) {
           console.warn('[TOOL_CALL_RECOVERY] Stream ended mid <tool_call> tag; flushing raw text instead of dropping it.');
           flushedDelta.content = (flushedDelta.content || '') + toolRecoveryLeftover;
+        }
+
+        if (streamLeakGuard) {
+          flushedDelta.content = streamLeakGuard.push(flushedDelta.content || '') + streamLeakGuard.flush();
         }
 
         if (formatFixer) {
