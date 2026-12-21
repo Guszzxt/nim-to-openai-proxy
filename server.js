@@ -729,10 +729,12 @@ async function guardedStream(req, res) {
                 e.status = r.status;
                 throw e;
             }
-            const content = r.data?.choices?.[0]?.message?.content || '';
+            const msg = r.data?.choices?.[0]?.message || {};
+            const content = msg.content || '';
+            const reasoning = msg.reasoning_content || '';
             const verdict = judgeResponse(content);
-            if (!best || verdict.score >= best.score) best = { data: r.data, content, score: verdict.score };
-            if (verdict.ok) { best = { data: r.data, content, score: verdict.score }; break; }
+            if (!best || verdict.score >= best.score) best = { data: r.data, content, reasoning, score: verdict.score };
+            if (verdict.ok) { best = { data: r.data, content, reasoning, score: verdict.score }; break; }
             console.warn(`[GUARD] resposta rejeitada (${verdict.reason}); tentativa ${attempt + 1}/${LEAK_RETRIES + 1}`);
         }
         clearInterval(keepAlive);
@@ -744,7 +746,12 @@ async function guardedStream(req, res) {
             created: d.created || Math.floor(Date.now() / 1000),
             model: d.model || req.body.model
         };
-        res.write(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: 'assistant', content: best.content }, finish_reason: null }] })}\n\n`);
+        if (best.reasoning) {
+            res.write(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: 'assistant', reasoning_content: best.reasoning }, finish_reason: null }] })}\n\n`);
+            res.write(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { content: best.content }, finish_reason: null }] })}\n\n`);
+        } else {
+            res.write(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: 'assistant', content: best.content }, finish_reason: null }] })}\n\n`);
+        }
         res.write(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: {}, finish_reason: d.choices?.[0]?.finish_reason || 'stop' }] })}\n\n`);
         res.write('data: [DONE]\n\n');
         res.end();
