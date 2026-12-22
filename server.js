@@ -1,4 +1,4 @@
-// server.js — OpenAI-compatible proxy for NVIDIA NIM
+// server.js — OpenAI-compatible proxy for NVIDIA NIM ✔️
 // Reasoning payload logic: reasoning.js. Tool-call leak recovery: tools.js.
 
 const express = require('express');
