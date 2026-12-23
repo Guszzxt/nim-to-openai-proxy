@@ -1,4 +1,4 @@
-// server.js — OpenAI-compatible proxy for NVIDIA NIM 
+// server.js — OpenAI-compatible proxy for NVIDIA NIM
 // Reasoning payload logic: reasoning.js. Tool-call leak recovery: tools.js.
 
 const express = require('express');
@@ -111,6 +111,7 @@ const FALLBACK_MODELS = [
 
 app.use(cors());
 app.use(express.json({ limit: '50mb' }));
+
 // Aceita POST na raiz e em /chat/completions (alguns clientes não completam o caminho)
 app.use((req, res, next) => {
   if (req.method === 'POST' && (req.path === '/' || req.path === '/chat/completions' || req.path === '/v1')) {
@@ -458,23 +459,87 @@ const DEFAULT_FORMAT_REMINDER = [
 
 const FORMAT_REMINDER = process.env.FORMAT_REMINDER ?? DEFAULT_FORMAT_REMINDER;
 
+// ---- Lista de trechos da mensagem do usuário (BEAT_LIST) ---------------
+// Modelos tendem a responder só ao FINAL de mensagens longas. Para evitar isso, o proxy numera os
+// trechos da última mensagem do usuário e acrescenta a lista ao fim do pedido (onde o modelo mais
+// presta atenção), pedindo uma reação a cada parte, em ordem. Não aparece no chat.
+// Mensagens curtas (menos de 3 trechos) não recebem a lista. Desligar: BEAT_LIST=off
+const BEAT_LIST = (process.env.BEAT_LIST ?? 'on').trim().toLowerCase() !== 'off';
+
+function messageText(content) {
+    if (typeof content === 'string') return content;
+    if (Array.isArray(content)) return content.filter(p => p && p.type === 'text').map(p => p.text || '').join('\n');
+    return '';
+}
+
+function buildBeatBlock(text) {
+    try {
+        const cleaned = String(text || '').replace(/\*\*/g, '').replace(/[*`]/g, '');
+        let parts = cleaned.split(/\n+/).map(s => s.trim()).filter(Boolean);
+        if (parts.length < 4) {
+            parts = parts.flatMap(p => p.split(/(?<=[.!?…])\s+(?=["“'(\[A-ZÀ-Ý])/)).map(s => s.trim()).filter(Boolean);
+        }
+        const mergeShort = arr => {
+            const out = [];
+            for (const p of arr) {
+                if (out.length && p.length < 30) out[out.length - 1] += ' ' + p;
+                else out.push(p);
+            }
+            return out;
+        };
+        let merged = mergeShort(parts);
+        // poucos trechos grandes: divide em frases para a lista ficar mais fina
+        if (merged.length < 8) {
+            const finer = mergeShort(merged.flatMap(p => p.split(/(?<=[.!?…])\s+(?=["“'(\[A-ZÀ-Ý])/)).map(x => x.trim()).filter(Boolean));
+            if (finer.length <= 12) merged = finer;
+        }
+        if (merged.length < 3) return '';
+        const MAX_ITEMS = 12;
+        let items = merged;
+        if (items.length > MAX_ITEMS) {
+            const size = Math.ceil(items.length / MAX_ITEMS);
+            const grouped = [];
+            for (let i = 0; i < items.length; i += size) grouped.push(items.slice(i, i + size).join(' '));
+            items = grouped;
+        }
+        const snip = s => (s.length > 130 ? s.slice(0, 127).trimEnd() + '...' : s);
+        const list = items.map((p, i) => `${i + 1}) ${snip(p)}`).join('\n');
+        return [
+            '[Coverage checklist. Apply it silently, never mention it and never quote it.]',
+            `The user's message has ${items.length} parts. Your response must react to EVERY part, in this order, through what the characters you control say, think, notice and do. Begin with part 1. Do not begin with the last part. Do not skip any part. Only after reacting to the last part may the story move forward. Never describe the user's character.`,
+            list
+        ].join('\n');
+    } catch (e) {
+        return '';
+    }
+}
+
 function withFormatReminder(messages) {
-    if (!FORMAT_REMINDER || FORMAT_REMINDER.trim().toLowerCase() === 'off') return messages;
+    const reminderOn = FORMAT_REMINDER && FORMAT_REMINDER.trim().toLowerCase() !== 'off';
+    if (!reminderOn && !BEAT_LIST) return messages;
     if (!Array.isArray(messages) || messages.length === 0) return messages;
     const last = messages[messages.length - 1];
     if (!last || last.role !== 'user') return messages;
 
+    const extras = [];
+    if (BEAT_LIST) {
+        const block = buildBeatBlock(messageText(last.content));
+        if (block) extras.push(block);
+    }
+    if (reminderOn) extras.push(FORMAT_REMINDER);
+    if (extras.length === 0) return messages;
+    const extra = extras.join('\n\n');
+
     let newLast;
     if (typeof last.content === 'string') {
-        newLast = { ...last, content: `${last.content}\n\n${FORMAT_REMINDER}` };
+        newLast = { ...last, content: `${last.content}\n\n${extra}` };
     } else if (Array.isArray(last.content)) {
-        newLast = { ...last, content: [...last.content, { type: 'text', text: FORMAT_REMINDER }] };
+        newLast = { ...last, content: [...last.content, { type: 'text', text: extra }] };
     } else {
         return messages;
     }
     return [...messages.slice(0, -1), newLast];
 }
-
 
 // ---- Filtro de formatação (FORMAT_FIX) ---------------------------------
 // Refaz os asteriscos da narração a partir das aspas ("fala") e das crases
@@ -667,6 +732,7 @@ class FormatFixer {
         return fixText(rest);
     }
 }
+
 // ---- Retry automático quando a resposta vem em espiral/lixo (LEAK_RETRIES) ----
 // Com LEAK_GUARD ligado, pedidos com stream passam por aqui: o proxy faz o pedido sem stream
 // (por dentro, para si mesmo), confere se a resposta presta e, se não, tenta de novo com
@@ -777,13 +843,14 @@ app.post('/v1/chat/completions', async (req, res) => {
 
     try {
         const { model, max_tokens, temperature, stream, reasoning_effort } = req.body;
-if (stream && LEAK_GUARD && LEAK_RETRIES > 0 && !req.body.tools
+
+        if (stream && LEAK_GUARD && LEAK_RETRIES > 0 && !req.body.tools
             && !req.headers['x-guard-internal']
             && !(SHOW_REASONING && req.headers['x-reasoning-format'] === 'inline')) {
             await guardedStream(req, res);
             return;
-}
-      
+        }
+
         if (stream) {
             res.setHeader('Content-Type', 'text/event-stream');
             res.setHeader('Cache-Control', 'no-cache');
