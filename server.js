@@ -722,23 +722,38 @@ function cleanLeaks(text) {
 
 // Acumula o texto do stream e libera linha por linha já corrigida.
 class FormatFixer {
-    constructor(holdAll = false) { this.buf = ''; this.holdAll = holdAll; }
-    push(text) {
-        this.buf += text || '';
-        if (this.holdAll) return '';
-        const idx = this.buf.lastIndexOf('\n');
-        if (idx < 0) return '';
-        const ready = this.buf.slice(0, idx + 1);
-        this.buf = this.buf.slice(idx + 1);
-        return fixText(ready);
-    }
-    flush() {
-        let rest = this.buf;
-        this.buf = '';
-        if (!rest) return '';
-        if (this.holdAll) rest = cleanLeaks(rest);
-        return fixText(rest);
-    }
+class FormatFixer {
+  constructor() { this.buf = ''; this.seen = new Set(); }
+  clean(text) {
+    if (!LEAK_GUARD) return text;
+    return text.split('\n').map(l => l
+      .replace(/<\/?think>/gi, '')
+      .replace(/\*[^*\n]{3,}\*/g, b => (isMeta(b) ? '' : b))
+    ).filter(l => {
+      const k = l.replace(/[*\s]/g, '').toLowerCase();
+      if (!k) return true;
+      if (/^\(.*\)$/.test(k)) return false;
+      if (!/["`*]/.test(l) && isMeta(l)) return false;
+      if (k.length >= 60) {
+        if (this.seen.has(k)) return false;
+        this.seen.add(k);
+      }
+      return true;
+    }).join('\n');
+  }
+  push(text) {
+    this.buf += text || '';
+    const i = this.buf.lastIndexOf('\n');
+    if (i < 0) return '';
+    const ready = this.buf.slice(0, i + 1);
+    this.buf = this.buf.slice(i + 1);
+    return fixText(this.clean(ready));
+  }
+  flush() {
+    const rest = this.buf;
+    this.buf = '';
+    return rest ? fixText(this.clean(rest)) : '';
+  }
 }
 
 // ---- Retry automático quando a resposta vem em espiral/lixo (LEAK_RETRIES) ----
@@ -917,7 +932,7 @@ const baseRequest = {
       let cleanedUp = false;
       const normalizer = new StreamNormalizer(usedModel);
       const toolRecovery = new ToolCallStreamRecovery();
-      const formatFixer = ((FORMAT_FIX || LEAK_GUARD) && !req.body.tools && !(SHOW_REASONING && inlineReasoning)) ? new FormatFixer(LEAK_GUARD) : null;
+      const formatFixer = ((FORMAT_FIX || LEAK_GUARD) && !req.body.tools && !(SHOW_REASONING && inlineReasoning)) ? new FormatFixer() : null;
 
       const cleanup = () => {
         if (cleanedUp) return;
