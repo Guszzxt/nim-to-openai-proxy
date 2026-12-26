@@ -104,7 +104,7 @@ const DEFAULT_MODEL = 'google/diffusiongemma-26b-a4b-it';
 
 // Ordered by observed reliability/speed — an early failing model delays every fallback behind it.
 const FALLBACK_MODELS = [
-  'deepseek-ai/deepseek-v4.1-flash',
+  
 ];
 
 // ─── Middleware ─────────────────────────────────────────────────────────
@@ -318,7 +318,15 @@ async function callWithFallback(baseRequest, models, enableThinking, clientReaso
     } catch (err) {
       lastError = err;
       const status = err.response?.status;
-
+      let d = err.response?.data;
+      if (d?.on) {
+        let t = '';
+        for await (const p of d) t += p;
+        d = t;
+      }
+      const motivo = typeof d === 'string' ? d : JSON.stringify(d);
+      err.message = `${model} → ${status || err.code}: ${motivo || err.message}`;
+  
       console.warn(
         `[FALLBACK] Model failed: ${model}`,
         status,
