@@ -722,7 +722,6 @@ function cleanLeaks(text) {
 
 // Acumula o texto do stream e libera linha por linha já corrigida.
 class FormatFixer {
-class FormatFixer {
   constructor() { this.buf = ''; this.seen = new Set(); }
   clean(text) {
     if (!LEAK_GUARD) return text;
